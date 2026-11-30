@@ -192,6 +192,23 @@ back to this service's own resolver, which is always valid. Already-published
 records are left alone — their URL is registered at DataCite and changing it is
 a deliberate act.
 
+## Institutions
+
+A prefix's institution must be in the shared vocabulary *and* in the tenant's
+`allowed_institutions` (empty means any). From a pod:
+
+```bash
+igsn-service list-institutions --tenant htmdec-girder   # * marks what it may use
+igsn-service add-institution --code SC --name 'University of Southern California' \
+    --lab X=Other                                       # --lab repeatable; default X=Other
+igsn-service allow-institution --tenant htmdec-girder --code SC
+```
+
+`add-institution` on an existing code only adds new labs; it refuses to rename
+an institution or lab, since the codes are baked into minted IGSNs. Both
+commands are safe to re-run. `allow-institution` on a tenant that currently
+allows *any* institution needs `--restrict`, because adding a code narrows it.
+
 ## Migration from Girder
 
 Each step is a separate command so it can be inspected before the next:
