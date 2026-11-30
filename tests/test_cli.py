@@ -7,9 +7,14 @@ IGSN, so it gets the most attention here.
 import httpx
 import pytest
 import respx
+from click.testing import CliRunner
+from conftest import TEST_DB_NAME, TEST_MONGO_URI
 
 from app import cli
+from app import db as db_module
 from app.cli import parse_igsn
+from app.config import get_settings
+from app.services.vocab import get_vocabularies, validate_prefix
 
 
 class TestParseIgsn:
@@ -579,3 +584,146 @@ class TestFixLandingPages:
         assert record["datacite"]["last_request"]["url"] == (
             f"https://igsn.example.org/{igsn}"
         )
+
+
+class TestListInstitutions:
+    async def test_lists_vocabulary_and_tenant_scope(self, database, tenant):
+        result = await cli.list_institutions(tenant_slug=tenant["slug"], db=database)
+        assert "JH" in result["institutions"]
+        assert result["allowed"] == ["JH", "NW"]
+
+    async def test_without_tenant_allowed_is_none(self, database):
+        result = await cli.list_institutions(db=database)
+        assert result["allowed"] is None
+
+    async def test_unknown_tenant_is_rejected(self, database):
+        with pytest.raises(ValueError, match="No tenant"):
+            await cli.list_institutions(tenant_slug="nope", db=database)
+
+
+class TestAddInstitution:
+    async def test_adds_with_default_lab(self, database):
+        before = await get_vocabularies(database)
+        result = await cli.add_institution(
+            code="sc", name="University of Southern California", db=database
+        )
+        assert result == {
+            "created": True, "added_labs": ["X"], "version": before["version"] + 1
+        }
+        vocab = await get_vocabularies(database)
+        assert vocab["institutions"]["SC"] == {
+            "code": "SC", "name": "University of Southern California", "labs": {"X": "Other"}
+        }
+        # Materials survive the rewrite.
+        assert vocab["materials"] == before["materials"]
+        assert validate_prefix("SCXMAL", vocab) == "SCXMAL"
+
+    async def test_adds_labs_to_existing(self, database):
+        result = await cli.add_institution(
+            code="NW", name="Northwestern University", labs={"a": "Some Lab"},
+            db=database,
+        )
+        assert result["created"] is False
+        assert result["added_labs"] == ["A"]
+        vocab = await get_vocabularies(database)
+        assert vocab["institutions"]["NW"]["labs"] == {"X": "Other", "A": "Some Lab"}
+
+    async def test_rerun_is_a_noop(self, database):
+        before = await get_vocabularies(database)
+        result = await cli.add_institution(
+            code="NW", name="Northwestern University", db=database
+        )
+        assert result["added_labs"] == []
+        assert (await get_vocabularies(database))["version"] == before["version"]
+
+    async def test_refuses_to_rename_institution(self, database):
+        with pytest.raises(ValueError, match="refusing to rename"):
+            await cli.add_institution(code="NW", name="Northwest U", db=database)
+
+    async def test_refuses_to_rename_lab(self, database):
+        with pytest.raises(ValueError, match="refusing to rename"):
+            await cli.add_institution(
+                code="NW", name="Northwestern University", labs={"X": "Misc"},
+                db=database,
+            )
+
+    @pytest.mark.parametrize("code,labs", [("S", None), ("SC1", None), ("SC", {"AB": "x"})])
+    async def test_rejects_malformed_codes(self, database, code, labs):
+        with pytest.raises(ValueError, match="must be"):
+            await cli.add_institution(code=code, name="n", labs=labs, db=database)
+
+
+class TestAllowInstitutions:
+    async def test_adds_code(self, database, tenant):
+        result = await cli.allow_institutions(
+            tenant_slug=tenant["slug"], codes=["tm", "JH"], db=database
+        )
+        assert result == {"added": ["TM"], "allowed": ["JH", "NW", "TM"]}
+        stored = await database["tenants"].find_one({"slug": tenant["slug"]})
+        assert stored["allowed_institutions"] == ["JH", "NW", "TM"]
+
+    async def test_unknown_code_is_rejected(self, database, tenant):
+        with pytest.raises(ValueError, match="Not in the vocabulary: ZZ"):
+            await cli.allow_institutions(
+                tenant_slug=tenant["slug"], codes=["ZZ"], db=database
+            )
+
+    async def test_unknown_tenant_is_rejected(self, database):
+        with pytest.raises(ValueError, match="No tenant"):
+            await cli.allow_institutions(tenant_slug="nope", codes=["JH"], db=database)
+
+    async def test_unrestricted_tenant_needs_restrict(self, database, tenant):
+        """An empty list means any institution; adding one narrows it."""
+        await database["tenants"].update_one(
+            {"slug": tenant["slug"]}, {"$set": {"allowed_institutions": []}}
+        )
+        with pytest.raises(ValueError, match="--restrict"):
+            await cli.allow_institutions(
+                tenant_slug=tenant["slug"], codes=["JH"], db=database
+            )
+        result = await cli.allow_institutions(
+            tenant_slug=tenant["slug"], codes=["JH"], restrict=True, db=database
+        )
+        assert result["allowed"] == ["JH"]
+
+
+class TestInstitutionCommands:
+    """The click shell: option parsing and output, against the real database."""
+
+    @pytest.fixture
+    def run(self, monkeypatch, database):
+        # Each command runs its own event loop via asyncio.run, so it needs its
+        # own client rather than the fixture's; point the real connect() at the
+        # test database.
+        monkeypatch.setenv("IGSN_MONGO_URI", TEST_MONGO_URI)
+        monkeypatch.setenv("IGSN_MONGO_DB", TEST_DB_NAME)
+        get_settings.cache_clear()
+        yield lambda *args: CliRunner().invoke(cli.cli, list(args))
+        get_settings.cache_clear()
+        db_module.set_db(database)
+
+    def test_add_then_allow_then_list(self, run, tenant):
+        out = run("add-institution", "--code", "SC",
+                  "--name", "University of Southern California",
+                  "--lab", "A=Some Lab", "--lab", "X=Other")
+        assert out.exit_code == 0, out.output
+        assert "Added SC with labs A, X" in out.output
+
+        out = run("allow-institution", "--tenant", tenant["slug"], "--code", "SC")
+        assert out.exit_code == 0, out.output
+        assert "Tenant now allows: JH, NW, SC" in out.output
+
+        out = run("list-institutions", "--tenant", tenant["slug"])
+        assert out.exit_code == 0, out.output
+        assert "* SC  University of Southern California  [A=Some Lab, X=Other]" in out.output
+        assert "  TM  " in out.output
+
+    def test_bad_lab_syntax(self, run):
+        out = run("add-institution", "--code", "SC", "--name", "x", "--lab", "A")
+        assert out.exit_code != 0
+        assert "expected CODE=Label" in out.output
+
+    def test_errors_are_reported_not_raised(self, run, tenant):
+        out = run("allow-institution", "--tenant", tenant["slug"], "--code", "ZZ")
+        assert out.exit_code == 1
+        assert "Not in the vocabulary: ZZ" in out.output

@@ -16,6 +16,10 @@ mint a duplicate IGSN. The allocator's duplicate-key retry is a backstop, not a
 substitute for getting this right, and ``seed_counters`` refuses to lower a
 counter for the same reason.
 
+``list-institutions``, ``add-institution`` and ``allow-institution`` maintain
+the institution vocabulary and each tenant's allowed codes, the same things the
+admin API's ``/vocabularies`` and ``/tenants`` routes change.
+
 The ``async def`` functions below hold the actual logic and are what the tests
 exercise; the click commands are a thin shell that connects to Mongo and calls
 them.
@@ -34,6 +38,7 @@ from .auth import generate_token, hash_token
 from .db import COUNTERS, RECORDS, TENANTS, connect, disconnect, ensure_indexes, get_db
 from .services import datacite
 from .services.allocator import doi_for
+from .services.vocab import get_vocabularies, set_vocabularies
 
 logger = logging.getLogger(__name__)
 
@@ -377,6 +382,110 @@ async def verify(*, db=None) -> dict:
     }
 
 
+async def list_institutions(*, tenant_slug: str | None = None, db=None) -> dict:
+    """The institution vocabulary, plus what one tenant may mint under.
+
+    ``allowed`` is None when no tenant was asked about, and an empty list when
+    the tenant may mint under any institution.
+    """
+    db = db if db is not None else get_db()
+    vocab = await get_vocabularies(db)
+    allowed = None
+    if tenant_slug is not None:
+        tenant = await db[TENANTS].find_one({"slug": tenant_slug})
+        if tenant is None:
+            raise ValueError(f"No tenant {tenant_slug}")
+        allowed = list(tenant.get("allowed_institutions") or [])
+    return {
+        "institutions": vocab.get("institutions", {}),
+        "version": int(vocab.get("version", 1)),
+        "allowed": allowed,
+    }
+
+
+async def add_institution(
+    *, code: str, name: str, labs: dict[str, str] | None = None, db=None
+) -> dict:
+    """Add an institution to the vocabulary, or add labs to an existing one.
+
+    Never renames anything: an institution or lab code is baked into every IGSN
+    minted under it, so a different name for an existing code is refused as a
+    likely typo rather than applied.
+    """
+    db = db if db is not None else get_db()
+    code = code.upper()
+    if not re.fullmatch(r"[A-Z]{2}", code):
+        raise ValueError(f"Institution code must be 2 letters, got {code!r}")
+    labs = {k.upper(): v for k, v in (labs or {"X": "Other"}).items()}
+    for lab in labs:
+        if not re.fullmatch(r"[A-Z]", lab):
+            raise ValueError(f"Lab code must be 1 letter, got {lab!r}")
+
+    vocab = await get_vocabularies(db)
+    institutions = vocab.get("institutions", {})
+    existing = institutions.get(code)
+    if existing is None:
+        institutions[code] = {"code": code, "name": name, "labs": labs}
+        added = sorted(labs)
+    else:
+        if existing.get("name") != name:
+            raise ValueError(
+                f"{code} already exists as {existing.get('name')!r}; refusing to "
+                f"rename it to {name!r}"
+            )
+        current = existing.setdefault("labs", {})
+        for lab, label in labs.items():
+            if lab in current and current[lab] != label:
+                raise ValueError(
+                    f"{code} lab {lab} already exists as {current[lab]!r}; refusing "
+                    f"to rename it to {label!r}"
+                )
+        added = sorted(set(labs) - set(current))
+        current.update({lab: labs[lab] for lab in added})
+
+    if existing is not None and not added:
+        return {"created": False, "added_labs": [], "version": int(vocab.get("version", 1))}
+    doc = await set_vocabularies(institutions, vocab.get("materials", {}), db=db)
+    return {"created": existing is None, "added_labs": added, "version": int(doc["version"])}
+
+
+async def allow_institutions(
+    *, tenant_slug: str, codes: list[str], restrict: bool = False, db=None
+) -> dict:
+    """Let a tenant mint under more institutions.
+
+    A tenant with an empty list may mint under *any* institution, so adding a
+    code to it is a restriction, not a grant. That needs ``restrict=True``.
+    """
+    db = db if db is not None else get_db()
+    codes = [c.upper() for c in codes]
+    vocab = await get_vocabularies(db)
+    unknown = [c for c in codes if c not in vocab.get("institutions", {})]
+    if unknown:
+        raise ValueError(
+            f"Not in the vocabulary: {', '.join(unknown)}. Run add-institution first."
+        )
+
+    tenant = await db[TENANTS].find_one({"slug": tenant_slug})
+    if tenant is None:
+        raise ValueError(f"No tenant {tenant_slug}")
+    current = list(tenant.get("allowed_institutions") or [])
+    if not current and not restrict:
+        raise ValueError(
+            f"Tenant {tenant_slug} may currently mint under any institution; "
+            f"allowing {', '.join(codes)} would restrict it to only those. "
+            "Pass --restrict if that is what you want."
+        )
+
+    added = [c for c in dict.fromkeys(codes) if c not in current]
+    if added:
+        await db[TENANTS].update_one(
+            {"slug": tenant_slug},
+            {"$addToSet": {"allowed_institutions": {"$each": added}}},
+        )
+    return {"added": added, "allowed": current + added}
+
+
 # --------------------------------------------------------------------------- #
 # CLI shell
 # --------------------------------------------------------------------------- #
@@ -574,6 +683,106 @@ def cli_verify():
         )
         raise SystemExit(1)
     click.echo("\nAll counters are at or above their highest record.")
+
+
+def _parse_labs(ctx, param, values):
+    labs = {}
+    for value in values:
+        lab, sep, label = value.partition("=")
+        if not sep or not lab or not label:
+            raise click.BadParameter(f"expected CODE=Label, got {value!r}")
+        labs[lab.strip()] = label.strip()
+    return labs or None
+
+
+@cli.command("list-institutions")
+@click.option(
+    "--tenant", "tenant_slug", default=None, help="Also mark what this tenant may use."
+)
+def cli_list_institutions(tenant_slug):
+    """Show the institution vocabulary and, optionally, a tenant's allowed codes."""
+
+    async def inner():
+        return await list_institutions(tenant_slug=tenant_slug)
+
+    try:
+        result = _run(inner)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    allowed = result["allowed"]
+    for code, inst in sorted(result["institutions"].items()):
+        mark = ""
+        if allowed is not None:
+            mark = "* " if not allowed or code in allowed else "  "
+        labs = ", ".join(f"{k}={v}" for k, v in sorted(inst.get("labs", {}).items()))
+        click.echo(f"{mark}{code}  {inst.get('name', '')}  [{labs}]")
+    click.echo(f"\nVocabulary version {result['version']}")
+    if allowed is not None:
+        scope = ", ".join(allowed) if allowed else "ANY institution"
+        click.echo(f"Tenant {tenant_slug} may mint under (*): {scope}")
+
+
+@cli.command("add-institution")
+@click.option("--code", required=True, help="2-letter institution code, e.g. SC")
+@click.option("--name", required=True, help="e.g. 'University of Southern California'")
+@click.option(
+    "--lab",
+    "labs",
+    multiple=True,
+    callback=_parse_labs,
+    help="Lab as CODE=Label (repeatable). Default: X=Other.",
+)
+def cli_add_institution(code, name, labs):
+    """Add an institution to the vocabulary, or add labs to an existing one."""
+
+    async def inner():
+        return await add_institution(code=code, name=name, labs=labs)
+
+    try:
+        result = _run(inner)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    code = code.upper()
+    if result["created"]:
+        click.echo(f"Added {code} with labs {', '.join(result['added_labs'])}")
+    elif result["added_labs"]:
+        click.echo(f"Added labs {', '.join(result['added_labs'])} to {code}")
+    else:
+        click.echo(f"{code} already present with those labs, unchanged")
+        return
+    click.echo(f"Vocabulary now at version {result['version']}")
+
+
+@cli.command("allow-institution")
+@click.option("--tenant", "tenant_slug", required=True)
+@click.option(
+    "--code", "codes", required=True, multiple=True, help="Institution code (repeatable)."
+)
+@click.option(
+    "--restrict",
+    is_flag=True,
+    help="Required when the tenant currently may use any institution.",
+)
+def cli_allow_institution(tenant_slug, codes, restrict):
+    """Let a tenant mint under one or more institutions already in the vocabulary."""
+
+    async def inner():
+        return await allow_institutions(
+            tenant_slug=tenant_slug, codes=list(codes), restrict=restrict
+        )
+
+    try:
+        result = _run(inner)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if result["added"]:
+        click.echo(f"Allowed {', '.join(result['added'])} for {tenant_slug}")
+    else:
+        click.echo(f"{tenant_slug} already allowed {', '.join(c.upper() for c in codes)}")
+    click.echo(f"Tenant now allows: {', '.join(result['allowed'])}")
 
 
 if __name__ == "__main__":  # pragma: no cover
